@@ -3,6 +3,7 @@ from edgewalker_platform.brokers import default_position_accounting_mode, source
 
 import copy
 import logging
+import math
 import re
 import uuid
 from datetime import datetime, timezone
@@ -187,12 +188,39 @@ def _reject_invalid_rules(definition: Any) -> None:
     silently: refuse to store such a definition (same checks the runner logs)."""
     if not isinstance(definition, dict):
         return
-    problems = validate_definition(definition)
+    problems = validate_definition(definition) + rule_size_problems(definition)
     if problems:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Regole non valide: " + "; ".join(problems),
         )
+
+
+def rule_size_problems(definition: dict[str, Any]) -> list[str]:
+    """Entry rules whose ``size`` can never open a trade.
+
+    The runtime refuses an entry whose quantity is not positive: an explicit
+    null, a non-positive or non-finite number, an empty expression. A missing
+    ``size`` is the default (1) and a non-empty string is an expression,
+    resolved bar by bar.
+    """
+    strategy = definition.get("strategy") if isinstance(definition.get("strategy"), dict) else definition
+    rules = strategy.get("rules")
+    problems: list[str] = []
+    for idx, rule in enumerate(rules if isinstance(rules, list) else []):
+        if not isinstance(rule, dict) or "size" not in rule:
+            continue
+        if str(rule.get("action") or "").lower() not in ("buy", "sell", "long", "short"):
+            continue
+        size = rule["size"]
+        if isinstance(size, str):
+            valid = bool(size.strip())
+        else:
+            valid = isinstance(size, (int, float)) and not isinstance(size, bool) and math.isfinite(size) and size > 0
+        if not valid:
+            name = str(rule.get("name") or f"#{idx + 1}")
+            problems.append(f"rule '{name}': size {size!r} must be a positive number or an expression")
+    return problems
 
 
 def _strip_rule_chat_ids(value: Any) -> Any:
