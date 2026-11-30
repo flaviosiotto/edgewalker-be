@@ -62,6 +62,11 @@ class LiveStatus(str, Enum):
         return frozenset({cls.STARTING.value, cls.RUNNING.value, cls.PAUSED.value, cls.STOPPING.value})
 
 
+# Instance-dict slot (not a mapped column) holding the active live session
+# resolved in bulk by ``strategy_service.list_strategies``; see ``Strategy.live``.
+PRELOADED_LIVE_KEY = "_preloaded_live"
+
+
 class Strategy(SQLModel, table=True):
     """Design-time strategy definition. No runtime/live state here."""
     __tablename__ = "strategies"
@@ -216,7 +221,14 @@ class Strategy(SQLModel, table=True):
         alive — see LiveStatus.active_values(). A crashed (error) or stopped
         session is NOT returned, so the caller routes the user to the strategy
         design instead of into a dead live view.
+
+        The list endpoint resolves the active session of every strategy with
+        one query and parks it under ``PRELOADED_LIVE_KEY``: reading it from
+        there avoids hydrating the whole session history (heavy JSONB rows)
+        only to pick one.
         """
+        if PRELOADED_LIVE_KEY in self.__dict__:
+            return self.__dict__[PRELOADED_LIVE_KEY]
         if not self.live_sessions:
             return None
         # live_sessions is ordered id DESC (most recent first).

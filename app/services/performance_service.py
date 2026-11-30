@@ -135,6 +135,58 @@ def compute_strategy_performance(
     return stats
 
 
+def compute_strategies_performance_totals(
+    session: Session,
+    *,
+    strategy_ids: list[int],
+) -> dict[int, tuple[PerformanceTotals, int]]:
+    """Lifetime ledger totals and live-session count of many strategies at once.
+
+    Same population and same arithmetic (``_totals``) as
+    ``compute_strategy_performance(daily=False, breakdown=False)`` plus
+    ``strategy_live_session_count``, in two queries overall instead of three
+    per strategy: this is what the strategy list needs for its cards. Only the
+    ledger columns the totals read are fetched.
+    """
+    result: dict[int, tuple[PerformanceTotals, int]] = {}
+    if not strategy_ids:
+        return result
+    strategy_of_live: dict[int, int] = {}
+    sessions: dict[int, int] = defaultdict(int)
+    for live_id, strategy_id in session.exec(
+        select(StrategyLive.id, StrategyLive.strategy_id)
+        .where(StrategyLive.strategy_id.in_(strategy_ids))  # type: ignore[attr-defined]
+    ).all():
+        sessions[strategy_id] += 1
+        if live_id is not None:
+            strategy_of_live[live_id] = strategy_id
+
+    by_strategy: dict[int, list] = defaultdict(list)
+    if strategy_of_live:
+        rows = session.exec(
+            select(
+                LiveTrade.strategy_live_id,
+                LiveTrade.currency,
+                LiveTrade.exit_time,
+                LiveTrade.realized_pnl,
+                LiveTrade.commission,
+                LiveTrade.swap,
+                LiveTrade.net_pnl,
+                LiveTrade.net_pnl_account_ccy,
+            )
+            .where(LiveTrade.strategy_live_id.in_(list(strategy_of_live)))  # type: ignore[union-attr]
+            .order_by(LiveTrade.exit_time.asc(), LiveTrade.id.asc())  # type: ignore[union-attr]
+        ).all()
+        for row in rows:
+            by_strategy[strategy_of_live[row.strategy_live_id]].append(row)
+
+    for strategy_id in strategy_ids:
+        trades = by_strategy.get(strategy_id)
+        totals = _totals(trades) if trades else PerformanceTotals()
+        result[strategy_id] = (totals, sessions.get(strategy_id, 0))
+    return result
+
+
 def strategy_live_session_count(session: Session, strategy_id: int) -> int:
     return len(session.exec(select(StrategyLive.id).where(StrategyLive.strategy_id == strategy_id)).all())
 

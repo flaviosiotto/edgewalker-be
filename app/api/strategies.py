@@ -34,8 +34,13 @@ from app.schemas.strategy import (
 )
 from app.schemas.chat import ChatCreate, ChatRead
 from app.services.live_summary_service import build_live_summary
-from app.services.performance_service import compute_strategy_performance, list_strategy_trades, strategy_live_session_count
-from app.schemas.performance import PerformanceStats
+from app.services.performance_service import (
+    compute_strategies_performance_totals,
+    compute_strategy_performance,
+    list_strategy_trades,
+    strategy_live_session_count,
+)
+from app.schemas.performance import PerformanceStats, PerformanceTotals
 from app.schemas.live_trading import LiveTradeRead
 from app.services.strategy_service import (
     explorable_parameters_of,
@@ -96,9 +101,17 @@ def _publish_strategy_updated(strategy, *, origin: str, request_id: str | None) 
         logger.debug("strategy-events publish failed (non-critical): %s", exc)
 
 
-def _serialize_strategy_with_live(session: Session, strategy) -> StrategyRead:
+def _serialize_strategy_with_live(
+    session: Session,
+    strategy,
+    *,
+    performance: tuple[PerformanceTotals, int] | None = None,
+) -> StrategyRead:
     """Build a StrategyRead with the strategy-scoped ledger summary and, when a
-    live session exists, its runtime `live_summary`."""
+    live session exists, its runtime `live_summary`.
+
+    ``performance`` = (ledger totals, live-session count) already computed in
+    bulk by the list endpoint; without it the figures are computed here."""
     payload = StrategyRead.model_validate(strategy)
     account = strategy.account
     if account is not None:
@@ -108,13 +121,21 @@ def _serialize_strategy_with_live(session: Session, strategy) -> StrategyRead:
     sl = strategy.live
     if sl is not None:
         payload.live_summary = build_live_summary(session, sl)
-    payload.performance_summary = _strategy_performance_summary(session, strategy, active_live_id=sl.id if sl else None)
+    if performance is None:
+        stats = compute_strategy_performance(session, strategy_id=strategy.id, daily=False, breakdown=False)
+        performance = (stats.totals, strategy_live_session_count(session, strategy.id))
+    payload.performance_summary = _strategy_performance_summary(
+        performance[0], sessions=performance[1], active_live_id=sl.id if sl else None,
+    )
     return payload
 
 
-def _strategy_performance_summary(session: Session, strategy, *, active_live_id: int | None) -> StrategyPerformanceSummary:
-    stats = compute_strategy_performance(session, strategy_id=strategy.id, daily=False, breakdown=False)
-    totals = stats.totals
+def _strategy_performance_summary(
+    totals: PerformanceTotals,
+    *,
+    sessions: int,
+    active_live_id: int | None,
+) -> StrategyPerformanceSummary:
     return StrategyPerformanceSummary(
         total_pnl=totals.net if (totals.trades or not totals.unreconciled_trades) else None,
         realized_gross=totals.realized_gross,
@@ -129,7 +150,7 @@ def _strategy_performance_summary(session: Session, strategy, *, active_live_id:
         wins=totals.wins,
         losses=totals.losses,
         win_rate=totals.win_rate,
-        sessions=strategy_live_session_count(session, strategy.id),
+        sessions=sessions,
         active_live_id=active_live_id,
         first_exit_at=totals.first_exit_at,
         last_exit_at=totals.last_exit_at,
@@ -188,7 +209,11 @@ def list_strategies_endpoint(
     current_user: User = Depends(get_current_active_user),
 ):
     strategies = list_strategies(session, current_user.id)
-    return [_serialize_strategy_with_live(session, s) for s in strategies]
+    performance = compute_strategies_performance_totals(session, strategy_ids=[s.id for s in strategies])
+    return [
+        _serialize_strategy_with_live(session, s, performance=performance.get(s.id))
+        for s in strategies
+    ]
 
 
 @router.post("/bulk/copy", response_model=StrategyBulkCopyResponse)

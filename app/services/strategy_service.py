@@ -26,6 +26,7 @@ from app.models.strategy import (
     BacktestTrade,
     BacktestTrial,
     LiveStatus,
+    PRELOADED_LIVE_KEY,
     Strategy,
     StrategyLive,
 )
@@ -492,12 +493,33 @@ def create_strategy(session: Session, payload: StrategyCreate, user_id: int) -> 
 
 
 def list_strategies(session: Session, user_id: int) -> list[Strategy]:
+    """The user's strategies, newest first, each with its active live session.
+
+    ``live_sessions`` is deliberately NOT loaded: the history grows without
+    bound and every row carries JSONB snapshots (definition, layout, metrics).
+    The active session of each strategy comes from one query and is handed to
+    ``Strategy.live`` through ``PRELOADED_LIVE_KEY``.
+    """
     stmt = select(Strategy).options(
         selectinload(Strategy.chats),
-        selectinload(Strategy.live_sessions),
         selectinload(Strategy.account).selectinload(Account.connection),
     ).where(Strategy.user_id == user_id).order_by(Strategy.id.desc())
-    return list(session.exec(stmt).all())
+    strategies = list(session.exec(stmt).all())
+    strategy_ids = [s.id for s in strategies if s.id is not None]
+    active_by_strategy: dict[int, StrategyLive] = {}
+    if strategy_ids:
+        active_rows = session.exec(
+            select(StrategyLive)
+            .where(StrategyLive.strategy_id.in_(strategy_ids))  # type: ignore[attr-defined]
+            .where(StrategyLive.status.in_(LiveStatus.active_values()))  # type: ignore[attr-defined]
+            .order_by(StrategyLive.id.desc())  # type: ignore[union-attr]
+        ).all()
+        for sl in active_rows:
+            # Most recent active session wins, as in ``Strategy.live``.
+            active_by_strategy.setdefault(sl.strategy_id, sl)
+    for s in strategies:
+        s.__dict__[PRELOADED_LIVE_KEY] = active_by_strategy.get(s.id)
+    return strategies
 
 
 def get_strategy(session: Session, strategy_id: int, user_id: int | None = None) -> Strategy:
