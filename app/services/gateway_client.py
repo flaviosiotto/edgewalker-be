@@ -236,8 +236,12 @@ class GatewayClient:
     # ── Options (chain, quotes snapshot, readiness) ───────────────────────
 
     async def order_capacity(self, *, symbol: str, side: str, account: str,
-                             quantity: float | None = None, percentage: float | None = None) -> dict:
+                             quantity: float | None = None, percentage: float | None = None,
+                             refresh: bool = False) -> dict:
+        """The gateway reuses the broker's facts for a few seconds; ``refresh`` reads them again."""
         params: dict[str, Any] = {"symbol": symbol, "side": side, "account": account}
+        if refresh:
+            params["refresh"] = "true"
         if quantity is not None:
             params["quantity"] = quantity
         if percentage is not None:

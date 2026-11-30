@@ -167,6 +167,7 @@ async def get_order_capacity_endpoint(
     account_id: int, symbol: str, side: str,
     quantity: float | None = Query(default=None, ge=0, allow_inf_nan=False),
     percentage: float | None = Query(default=None, ge=0, le=100, allow_inf_nan=False),
+    refresh: bool = False,
     session: Session = Depends(get_session),
     current_user: User = Depends(get_current_active_or_consultative_user),
 ):
@@ -184,7 +185,7 @@ async def get_order_capacity_endpoint(
     try:
         return await client.order_capacity(
             symbol=symbol, side=side.lower(), account=broker_account,
-            quantity=quantity, percentage=percentage,
+            quantity=quantity, percentage=percentage, refresh=refresh,
         )
     except GatewayRejectedError as exc:
         logger.warning("Order capacity unavailable: %s", exc)

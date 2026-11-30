@@ -62,7 +62,7 @@ def test_capacity_endpoint_checks_ownership_and_releases_db_before_broker_read(m
 
     async def capacity(self, **kwargs):
         assert events == ["close"]
-        assert kwargs == dict(symbol="INSTRUMENT", side="buy", account="broker-account", quantity=None, percentage=25)
+        assert kwargs == dict(symbol="INSTRUMENT", side="buy", account="broker-account", quantity=None, percentage=25, refresh=True)
         events.append("broker")
         if unsupported:
             raise GatewayUnavailableError("Not supported", status_code=501, detail="Not supported")
@@ -72,7 +72,7 @@ def test_capacity_endpoint_checks_ownership_and_releases_db_before_broker_read(m
     monkeypatch.setattr(accounts, "get_connection", owned_connection)
     monkeypatch.setattr(GatewayClient, "order_capacity", capacity)
     session = SimpleNamespace(close=lambda: events.append("close"))
-    params = dict(account_id=9, symbol="INSTRUMENT", side="BUY", quantity=None, percentage=25, session=session)
+    params = dict(account_id=9, symbol="INSTRUMENT", side="BUY", quantity=None, percentage=25, refresh=True, session=session)
     if unsupported:
         with pytest.raises(HTTPException) as info:
             asyncio.run(accounts.get_order_capacity_endpoint(**params, current_user=SimpleNamespace(id=7)))
