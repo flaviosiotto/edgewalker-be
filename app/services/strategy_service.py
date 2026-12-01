@@ -522,6 +522,20 @@ def list_strategies(session: Session, user_id: int) -> list[Strategy]:
     return strategies
 
 
+def require_owned_strategy(session: Session, strategy_id: int, user_id: int) -> None:
+    """404 unless the strategy exists and belongs to the user.
+
+    Ownership check for endpoints that only need the id (performance, trades):
+    ``get_strategy`` would hydrate chats and the whole live-session history
+    (heavy JSONB rows) just to answer yes/no.
+    """
+    found = session.exec(
+        select(Strategy.id).where(Strategy.id == strategy_id).where(Strategy.user_id == user_id)
+    ).first()
+    if found is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategy not found")
+
+
 def get_strategy(session: Session, strategy_id: int, user_id: int | None = None) -> Strategy:
     stmt = select(Strategy).options(
         selectinload(Strategy.chats),

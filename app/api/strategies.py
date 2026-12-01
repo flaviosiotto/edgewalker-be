@@ -50,6 +50,7 @@ from app.services.strategy_service import (
     delete_strategy,
     get_strategy,
     list_strategies,
+    require_owned_strategy,
     update_strategy,
     list_strategy_chats,
     create_strategy_chat,
@@ -168,9 +169,7 @@ def get_strategy_performance_endpoint(
     """Strategy performance from the single trades ledger: every live session
     of the strategy, with daily series and per-session breakdown. Same figures
     as the strategy card, available whether or not the strategy is live."""
-    strategy = get_strategy(session, strategy_id, current_user.id)
-    if strategy is None:
-        raise HTTPException(status_code=404, detail="Strategy not found")
+    require_owned_strategy(session, strategy_id, current_user.id)
     return compute_strategy_performance(session, strategy_id=strategy_id, start=start, end=end)
 
 
@@ -186,9 +185,7 @@ def list_strategy_trades_endpoint(
     """Closed trades (ledger rows) of every live session of the strategy,
     oldest exit first: the rows behind ``/performance``, for the trade
     analysis of the workspace Performance tab."""
-    strategy = get_strategy(session, strategy_id, current_user.id)
-    if strategy is None:
-        raise HTTPException(status_code=404, detail="Strategy not found")
+    require_owned_strategy(session, strategy_id, current_user.id)
     trades = list_strategy_trades(session, strategy_id=strategy_id, start=start, end=end, limit=limit)
     return [LiveTradeRead.model_validate(trade) for trade in trades]
 

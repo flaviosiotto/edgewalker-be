@@ -349,16 +349,18 @@ def _breakdown_by_live(session: Session, trades: list[LiveTrade]) -> list[Perfor
     for trade in trades:
         by_live[trade.strategy_live_id].append(trade)
     live_ids = [live_id for live_id in by_live if live_id is not None]
-    live_meta: dict[int, tuple[StrategyLive, str | None]] = {}
+    # (strategy_id, strategy name, symbol) per session. Columns only: the
+    # StrategyLive row carries JSONB snapshots that are useless here.
+    live_meta: dict[int, tuple[int, str | None, str | None]] = {}
     if live_ids:
-        rows = session.exec(
-            select(StrategyLive, Strategy.name)
+        meta_rows = session.exec(
+            select(StrategyLive.id, StrategyLive.strategy_id, Strategy.name, StrategyLive.symbol)
             .join(Strategy, StrategyLive.strategy_id == Strategy.id)
             .where(StrategyLive.id.in_(live_ids))  # type: ignore[union-attr]
         ).all()
-        for live, name in rows:
-            if live.id is not None:
-                live_meta[live.id] = (live, name)
+        for meta_live_id, strategy_id, name, symbol in meta_rows:
+            if meta_live_id is not None:
+                live_meta[meta_live_id] = (strategy_id, name, symbol)
 
     items: list[PerformanceBreakdownItem] = []
     for live_id, rows in by_live.items():
@@ -366,9 +368,9 @@ def _breakdown_by_live(session: Session, trades: list[LiveTrade]) -> list[Perfor
         items.append(
             PerformanceBreakdownItem(
                 strategy_live_id=live_id,
-                strategy_id=meta[0].strategy_id if meta else None,
+                strategy_id=meta[0] if meta else None,
                 strategy_name=meta[1] if meta else None,
-                symbol=meta[0].symbol if meta else None,
+                symbol=meta[2] if meta else None,
                 totals=_totals(rows),
             )
         )

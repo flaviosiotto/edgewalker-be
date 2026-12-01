@@ -204,3 +204,42 @@ def test_list_query_count_does_not_grow_with_session_history(session, tenant):
         assert baseline <= 7, [st.split("FROM")[-1][:70] for st in statements]
     finally:
         stop()
+
+
+def test_performance_endpoint_checks_ownership_without_loading_the_strategy(session, tenant):
+    from fastapi import HTTPException
+
+    from app.api.strategies import get_strategy_performance_endpoint, list_strategy_trades_endpoint
+    from app.models.user import User
+
+    _ledger_tables(session)
+    user, conn, acc = tenant
+    strategy = _strategy(session, user, acc, "lb-perf")
+    lives = [_live(strategy, conn, acc, "stopped") for _ in range(4)]
+    session.add_all(lives)
+    session.commit()
+    t0 = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
+    session.add_all([_trade(acc, live.id, t0 + timedelta(days=i), 10.0) for i, live in enumerate(lives)])
+    session.commit()
+    session.expunge_all()
+
+    stats = get_strategy_performance_endpoint(strategy.id, start=None, end=None, session=session, current_user=user)
+    assert stats.totals.trades == 4
+    assert len(stats.daily) == 4
+    assert len(stats.breakdown) == 4
+    assert {item.strategy_name for item in stats.breakdown} == {"lb-perf"}
+    assert {item.symbol for item in stats.breakdown} == {"BTCUSDT"}
+    assert {item.strategy_id for item in stats.breakdown} == {strategy.id}
+    rows = list_strategy_trades_endpoint(strategy.id, start=None, end=None, limit=5000, session=session, current_user=user)
+    assert len(rows) == 4
+    # Neither endpoint hydrates the Strategy row or the session history.
+    assert not [obj for obj in session.identity_map.values() if type(obj).__name__ in {"Strategy", "StrategyLive"}]
+
+    stranger = User(id=-1, email="nobody@example.com", username="nobody", hashed_password="x")
+    for call in (
+        lambda: get_strategy_performance_endpoint(strategy.id, start=None, end=None, session=session, current_user=stranger),
+        lambda: list_strategy_trades_endpoint(strategy.id, start=None, end=None, limit=5000, session=session, current_user=stranger),
+    ):
+        with pytest.raises(HTTPException) as exc:
+            call()
+        assert exc.value.status_code == 404
