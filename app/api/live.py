@@ -384,6 +384,22 @@ def _serialize_live_detail(session: Session, sl: StrategyLive) -> LiveStrategyDe
     )
 
 
+def _design_layout_for_live(layout: Any) -> dict[str, Any] | None:
+    """Design layout snapshot a new live session starts from.
+
+    Everything is inherited except the date range: a window picked while
+    designing would pin the live chart to the past.
+    """
+    if not isinstance(layout, dict):
+        return None
+    inherited = {k: v for k, v in layout.items() if k != "timeRange"}
+    chart_settings = inherited.get("chartSettings")
+    if isinstance(chart_settings, dict) and isinstance(chart_settings.get("trading"), dict):
+        trading = {k: v for k, v in chart_settings["trading"].items() if k != "dateRange"}
+        inherited["chartSettings"] = {**chart_settings, "trading": trading}
+    return inherited
+
+
 async def _start_live_instance_internal(
     session: Session,
     *,
@@ -449,6 +465,9 @@ async def _start_live_instance_internal(
         definition=inject_user_indicator_refs(
             _strip_rule_chat_ids(strategy.definition), user_id
         ),
+        # The live chart starts from the design's chart preferences
+        # (timezone, extended hours, labels, countdown, pane sizes…).
+        layout_config=_design_layout_for_live(strategy.layout_config),
     )
     session.add(sl)
     session.commit()
