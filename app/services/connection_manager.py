@@ -34,7 +34,7 @@ from sqlmodel import Session, select
 from app.db.database import get_session_context
 from app.models.connection import Account, Connection, ConnectionStatus, AccountSnapshot
 from app.services.broker_connectors.base import ConnectorResult, DiscoveredAccount
-from app.services.tws_diagnostics import read_tws_logs, redact_tws_logs, tws_dialog_status, tws_open_dialog, tws_phase
+from app.services.tws_diagnostics import read_tws_logs, redact_tws_logs, tws_dialog_status, tws_exit_message, tws_open_dialog, tws_phase
 from app.services.tws_launch_service import (
     clear_tws_launch_session,
     create_tws_launch_url,
@@ -1741,6 +1741,7 @@ class ConnectionManager:
                 raise ValueError("Connection not found")
             config = dict(conn.config or {})
             status_value = conn.status
+            stored_message = getattr(conn, "status_message", None)
 
         launch_url = None
         # Anche a connessione attiva: il GUI di IB Gateway può restare bloccato su
@@ -1776,6 +1777,8 @@ class ConnectionManager:
             except Exception:
                 logs_error = "Log TWS non disponibili."
         phase, message = tws_phase(status_value, container.status if container else "missing", logs, api_ready=ready)
+        if phase == "error" and status_value == ConnectionStatus.ERROR.value and stored_message:
+            message = stored_message
         return {
             "service_ready": gateway_started,
             "authenticated": ready,
@@ -1861,6 +1864,32 @@ class ConnectionManager:
             conn.updated_at = datetime.now(timezone.utc)
             session.commit()
 
+    async def _fail_exited_tws_login(self, connection_id: int, container: Any, config: dict[str, Any]) -> None:
+        """Chiude in errore un login il cui IB Gateway e' uscito.
+
+        Il container twsgw non si riavvia da solo: senza questo la connessione
+        resta in "login in corso" finche' non scade il timeout di inattivita'.
+        Lo script di avvio riversa i log di IBC sullo stdout quando esce, quindi
+        il motivo si legge dai log del container anche da fermo.
+        """
+        logs: dict[str, str] = {}
+        try:
+            raw = await asyncio.to_thread(container.logs, tail=600)
+            environment = container.attrs.get("Config", {}).get("Env", []) or []
+            logs = {"launcher": redact_tws_logs(raw[-262144:].decode("utf-8", errors="replace"), config, environment)}
+        except Exception:
+            logger.debug("Could not read logs of exited TWS container for connection %s", connection_id, exc_info=True)
+        message = tws_exit_message(logs)
+        with get_session_context() as session:
+            conn = session.get(Connection, connection_id)
+            if conn is None or conn.status != ConnectionStatus.AWAITING_AUTH.value:
+                return
+            conn.status = ConnectionStatus.ERROR.value
+            conn.status_message = message
+            conn.updated_at = datetime.now(timezone.utc)
+            session.commit()
+        logger.error("TWS login for connection %s ended: IB Gateway exited (%s)", connection_id, message)
+
     async def _try_autocomplete_tws_connection(
         self, connection_id: int, config: dict[str, Any]
     ) -> bool:
@@ -1872,6 +1901,9 @@ class ConnectionManager:
         (page reloaded, popup flow timed out, browser closed, ...).
         """
         container = self._get_tws_container(connection_id)
+        if container is not None and container.status in {"exited", "dead"}:
+            await self._fail_exited_tws_login(connection_id, container, config)
+            return False
         if container is None or container.status != "running":
             return False
 

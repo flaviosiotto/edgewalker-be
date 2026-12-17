@@ -86,15 +86,24 @@ def _plain_text(text: str) -> str:
     return re.sub(r'\s+', ' ', text).strip()
 
 
-def tws_open_dialog(logs: dict[str, str]) -> dict[str, str] | None:
+def tws_open_dialog(logs: dict[str, str], *, include_closed: bool = False) -> dict[str, str] | None:
     """Ultimo dialogo non gestito da IBC che risulta ancora aperto, con il suo testo.
 
     Ritorna ``{'window', 'text', 'kind'}`` (kind: ``unsupported_version`` o
     ``message``) oppure None. Un dialogo conta come chiuso se dopo la sua
     struttura il log riporta ``event=Closed`` per la stessa finestra o un login
-    completato.
+    completato. Con ``include_closed`` ritorna l'ultimo dialogo anche se chiuso:
+    serve quando IB Gateway e' gia' uscito e si cerca il motivo.
     """
     lines = (logs.get('ibc') or logs.get('launcher') or '').splitlines()
+    if not include_closed:
+        # A login completato IB Gateway apre finestre informative ("Login
+        # Messages"): non bloccano nulla e non vanno segnalate. Un nuovo
+        # tentativo di login (riavvio automatico) riapre la finestra utile.
+        last = {marker: max((i for i, line in enumerate(lines) if marker in line), default=-1)
+                for marker in ('Login has completed', 'Login attempt:')}
+        if last['Login has completed'] > last['Login attempt:']:
+            return None
     for index in range(len(lines) - 1, -1, -1):
         header = _STRUCTURE_HEADER.search(lines[index])
         if not header:
@@ -106,7 +115,7 @@ def tws_open_dialog(logs: dict[str, str]) -> dict[str, str] | None:
         if not window.startswith('dialog'):
             continue
         after = lines[end:]
-        if any('Login has completed' in line or (f'detected {window}; event=Closed' in line) for line in after):
+        if not include_closed and any(f'detected {window}; event=Closed' in line for line in after):
             return None
         parts: list[str] = []
         for match in _TEXT_COMPONENT.finditer('\n'.join(lines[index + 1:end])):
@@ -133,6 +142,17 @@ def tws_dialog_status(dialog: dict[str, str] | None) -> tuple[str, str] | None:
             "Non dipende dalle tue credenziali: la piattaforma va aggiornata, contatta il supporto."
         )
     return 'login', f"IB Gateway mostra un messaggio da confermare: \u00ab{dialog['text']}\u00bb. Apri TWS per rispondere."
+
+
+def tws_exit_message(logs: dict[str, str]) -> str:
+    """Messaggio per un IB Gateway uscito prima di completare il login."""
+    dialog = tws_open_dialog(logs, include_closed=True)
+    if dialog and dialog['kind'] == 'unsupported_version':
+        return tws_dialog_status(dialog)[1]
+    message = "IB Gateway si e' chiuso prima di completare il login. Riprova la connessione."
+    if dialog:
+        message += f" Ultimo messaggio di IB Gateway: \u00ab{dialog['text']}\u00bb."
+    return message
 
 
 def tws_phase(status: str, runtime_status: str, logs: dict[str, str], *, api_ready: bool = False) -> tuple[str, str]:

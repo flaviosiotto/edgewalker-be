@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
-from app.services.tws_diagnostics import redact_tws_logs, tws_open_dialog, tws_phase
+from app.services.tws_diagnostics import redact_tws_logs, tws_exit_message, tws_open_dialog, tws_phase
 
 
 class TwsDiagnosticsTests(unittest.TestCase):
@@ -62,6 +62,22 @@ class TwsDiagnosticsTests(unittest.TestCase):
         self.assertIsNone(tws_open_dialog({'ibc': self.UNSUPPORTED_LOG + '2026-12-17 08:01:00:000 IBC: Login has completed\n'}))
         self.assertEqual(tws_phase('awaiting_auth', 'running', {'ibc': closed})[0], 'login')
 
+    def test_exited_gateway_reports_the_dialog_that_was_closed(self):
+        closed = self.UNSUPPORTED_LOG + '2026-12-17 08:00:09:000 IBC: detected dialog entitled: ** no title **; event=Closed\n'
+        self.assertIn('1045.1j', tws_exit_message({'launcher': closed}))
+        self.assertIn('Riprova', tws_exit_message({}))
+
+    def test_informative_dialog_after_login_is_not_reported(self):
+        log = (
+            '2026-12-17 15:15:05:906 IBC: Login has completed\n'
+            '2026-12-17 15:15:10:692 IBC: detected dialog entitled: Login Messages; event=Opened\n'
+            '2026-12-17 15:15:10:692 IBC: Window structure for dialog entitled: Login Messages; event=Opened\n'
+            '|   |   |   null(javax.swing.JLabel){JLabel: Login Messages}\n'
+            '|   |   |   Close(jtscomponents.plaf.dq){JButton: }\n'
+        )
+        self.assertIsNone(tws_open_dialog({'ibc': log}))
+        self.assertEqual(tws_phase('awaiting_auth', 'running', {'ibc': log})[0], 'api')
+
     def test_other_dialog_text_reaches_the_user_while_waiting(self):
         log = (
             '2026-12-17 08:00:01:101 IBC: Window structure for dialog entitled: IBKR Gateway; event=Opened\n'
@@ -94,7 +110,7 @@ class TwsStatusTests(unittest.IsolatedAsyncioTestCase):
         logs = {'ibc': 'Second Factor Authentication initiated'}
         namespace = {
             'Any': object, 'asyncio': asyncio, 'get_session_context': context,
-            'Connection': object, 'ConnectionStatus': SimpleNamespace(AWAITING_AUTH=SimpleNamespace(value='awaiting_auth'), CONNECTED=SimpleNamespace(value='connected')),
+            'Connection': object, 'ConnectionStatus': SimpleNamespace(AWAITING_AUTH=SimpleNamespace(value='awaiting_auth'), CONNECTED=SimpleNamespace(value='connected'), ERROR=SimpleNamespace(value='error')),
             'TWS_API_PROBE_CACHE_SECONDS': 8, 'read_tws_logs': lambda *args: logs,
             'tws_phase': tws_phase, 'datetime': datetime, 'timezone': timezone,
         }
