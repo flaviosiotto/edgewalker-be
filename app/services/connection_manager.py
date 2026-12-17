@@ -34,7 +34,7 @@ from sqlmodel import Session, select
 from app.db.database import get_session_context
 from app.models.connection import Account, Connection, ConnectionStatus, AccountSnapshot
 from app.services.broker_connectors.base import ConnectorResult, DiscoveredAccount
-from app.services.tws_diagnostics import read_tws_logs, redact_tws_logs, tws_phase
+from app.services.tws_diagnostics import read_tws_logs, redact_tws_logs, tws_dialog_status, tws_open_dialog, tws_phase
 from app.services.tws_launch_service import (
     clear_tws_launch_session,
     create_tws_launch_url,
@@ -1832,6 +1832,35 @@ class ConnectionManager:
                 await clear_tws_launch_session(connection_id=connection_id, user_id=user_id)
             return result
 
+    async def _surface_tws_dialog(self, connection_id: int, container: Any, config: dict[str, Any]) -> None:
+        """Porta nello stato della connessione il dialogo che blocca IB Gateway.
+
+        Senza questo l'utente vede "login in corso" all'infinito e l'unico modo
+        di capire perche' e' aprire il GUI di IB Gateway. Un dialogo senza
+        rimedio dal lato utente (versione non piu' supportata) chiude il login
+        in errore; gli altri restano in attesa, col testo del dialogo.
+        """
+        try:
+            logs = await asyncio.to_thread(read_tws_logs, container, config)
+        except Exception:
+            return
+        dialog = tws_dialog_status(tws_open_dialog(logs))
+        if dialog is None:
+            return
+        phase, message = dialog
+        with get_session_context() as session:
+            conn = session.get(Connection, connection_id)
+            if conn is None or conn.status != ConnectionStatus.AWAITING_AUTH.value:
+                return
+            if phase != "error" and conn.status_message == message:
+                return
+            if phase == "error":
+                conn.status = ConnectionStatus.ERROR.value
+                logger.error("TWS login for connection %s blocked by IB Gateway: %s", connection_id, message)
+            conn.status_message = message
+            conn.updated_at = datetime.now(timezone.utc)
+            session.commit()
+
     async def _try_autocomplete_tws_connection(
         self, connection_id: int, config: dict[str, Any]
     ) -> bool:
@@ -1848,6 +1877,7 @@ class ConnectionManager:
 
         probe = await self._probe_tws_api(connection_id, config)
         if not probe.get("ready"):
+            await self._surface_tws_dialog(connection_id, container, config)
             return False
 
         logger.info(

@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
-from app.services.tws_diagnostics import redact_tws_logs, tws_phase
+from app.services.tws_diagnostics import redact_tws_logs, tws_open_dialog, tws_phase
 
 
 class TwsDiagnosticsTests(unittest.TestCase):
@@ -33,6 +33,50 @@ class TwsDiagnosticsTests(unittest.TestCase):
         cleaned = redact_tws_logs(text, {'password': 'new-secret', 'username': 'user-demo'}, ['TWS_PASSWORD=old-secret'])
         for secret in ('new-secret', 'old-secret', 'user-demo', 'other-secret', 'hidden', 'abc.def'):
             self.assertNotIn(secret, cleaned)
+
+    UNSUPPORTED_LOG = (
+        '2026-12-17 08:00:01:100 IBC: detected dialog entitled: ** no title **; event=Opened\n'
+        '2026-12-17 08:00:01:101 IBC: Window structure for dialog entitled: ** no title **; event=Opened\n'
+        '\n'
+        'null(javax.swing.JRootPane){Object.Component.Container.JComponent.JRootPane}\n'
+        '|   null(javax.swing.JLabel){JLabel: <html>The version of the application you are running, 1045.1j, is no longer supported.<br>\n'
+        'Please download the current version from our web site.</html>}\n'
+        '|   null(javax.swing.JButton){JButton: OK}\n'
+        '\n'
+    )
+
+    def test_unsupported_version_dialog_is_an_error_with_the_version(self):
+        logs = {'ibc': 'Second Factor Authentication initiated\n' + self.UNSUPPORTED_LOG}
+        dialog = tws_open_dialog(logs)
+        self.assertEqual(dialog['kind'], 'unsupported_version')
+        self.assertNotIn('<', dialog['text'])
+        for status in ('awaiting_auth', 'error', 'disconnected'):
+            phase, message = tws_phase(status, 'running', logs)
+            self.assertEqual(phase, 'error')
+            self.assertIn('1045.1j', message)
+        self.assertEqual(tws_phase('connected', 'running', logs)[0], 'connected')
+
+    def test_closed_or_superseded_dialog_is_ignored(self):
+        closed = self.UNSUPPORTED_LOG + '2026-12-17 08:00:09:000 IBC: detected dialog entitled: ** no title **; event=Closed\n'
+        self.assertIsNone(tws_open_dialog({'ibc': closed}))
+        self.assertIsNone(tws_open_dialog({'ibc': self.UNSUPPORTED_LOG + '2026-12-17 08:01:00:000 IBC: Login has completed\n'}))
+        self.assertEqual(tws_phase('awaiting_auth', 'running', {'ibc': closed})[0], 'login')
+
+    def test_other_dialog_text_reaches_the_user_while_waiting(self):
+        log = (
+            '2026-12-17 08:00:01:101 IBC: Window structure for dialog entitled: IBKR Gateway; event=Opened\n'
+            '\n'
+            'null(javax.swing.JOptionPane){JOptionPane: Please confirm the change}\n'
+            '|   null(javax.swing.JButton){JButton: OK}\n'
+            '\n'
+            '2026-12-17 08:00:02:000 IBC: detected frame entitled: IBKR Gateway; event=Activated\n'
+        )
+        phase, message = tws_phase('awaiting_auth', 'running', {'ibc': log})
+        self.assertEqual(phase, 'login')
+        self.assertIn('Please confirm the change', message)
+        self.assertEqual(tws_phase('awaiting_auth', 'running', {'ibc': log}, api_ready=True)[0], 'login')
+        frame = log.replace('for dialog entitled', 'for frame entitled')
+        self.assertIsNone(tws_open_dialog({'ibc': frame}))
 
     def test_disconnected_runtime_is_not_starting(self):
         self.assertEqual(tws_phase('disconnected', 'missing', {})[0], 'stopped')

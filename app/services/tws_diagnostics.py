@@ -14,8 +14,8 @@ def tail(path):
     try:
         with path.open('rb') as handle:
             handle.seek(0, 2)
-            handle.seek(max(0, handle.tell() - 65536))
-            return '\n'.join(handle.read(65536).decode('utf-8', errors='replace').splitlines()[-200:])
+            handle.seek(max(0, handle.tell() - 131072))
+            return '\n'.join(handle.read(131072).decode('utf-8', errors='replace').splitlines()[-400:])
     except OSError:
         return ''
 
@@ -63,11 +63,86 @@ def read_tws_logs(container: Any, config: dict[str, Any]) -> dict[str, str]:
     }
 
 
+# IBC scrive la struttura delle finestre che non riconosce (LogStructureScope=unknown,
+# LogStructureWhen=open nell'immagine twsgw): un'intestazione "Window structure for
+# <tipo e titolo>; event=Opened" seguita da una riga per componente, nella forma
+# "nome(classe){JLabel: testo}". E' l'unico posto in cui il testo di un dialogo di
+# IB Gateway arriva fuori dal GUI.
+_LOG_LINE = re.compile(r'^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}')
+_STRUCTURE_HEADER = re.compile(r'Window structure for (?P<window>.+?); event=')
+_TEXT_COMPONENT = re.compile(
+    r'\{(?:\[Disabled\])?(?:JLabel|JOptionPane|JTextArea|JTextPane|JEditorPane): (?P<text>.*?)\}[ \t]*$',
+    re.DOTALL | re.MULTILINE,
+)
+_UNSUPPORTED_VERSION = re.compile(r'version of the application.*?running,?\s*(?P<version>[\w.]+)?.*?no longer supported', re.I | re.S)
+TWS_DIALOG_TEXT_LIMIT = 300
+
+
+def _plain_text(text: str) -> str:
+    text = re.sub(r'(?i)<br\s*/?>', ' ', text)
+    text = re.sub(r'<[^>]+>', '', text)
+    for entity, char in (('&nbsp;', ' '), ('&amp;', '&'), ('&lt;', '<'), ('&gt;', '>'), ('&quot;', '"')):
+        text = text.replace(entity, char)
+    return re.sub(r'\s+', ' ', text).strip()
+
+
+def tws_open_dialog(logs: dict[str, str]) -> dict[str, str] | None:
+    """Ultimo dialogo non gestito da IBC che risulta ancora aperto, con il suo testo.
+
+    Ritorna ``{'window', 'text', 'kind'}`` (kind: ``unsupported_version`` o
+    ``message``) oppure None. Un dialogo conta come chiuso se dopo la sua
+    struttura il log riporta ``event=Closed`` per la stessa finestra o un login
+    completato.
+    """
+    lines = (logs.get('ibc') or logs.get('launcher') or '').splitlines()
+    for index in range(len(lines) - 1, -1, -1):
+        header = _STRUCTURE_HEADER.search(lines[index])
+        if not header:
+            continue
+        window = header.group('window')
+        end = index + 1
+        while end < len(lines) and not _LOG_LINE.match(lines[end]):
+            end += 1
+        if not window.startswith('dialog'):
+            continue
+        after = lines[end:]
+        if any('Login has completed' in line or (f'detected {window}; event=Closed' in line) for line in after):
+            return None
+        parts: list[str] = []
+        for match in _TEXT_COMPONENT.finditer('\n'.join(lines[index + 1:end])):
+            text = _plain_text(match.group('text'))
+            if text and text not in parts:
+                parts.append(text)
+        text = ' '.join(parts)
+        if not text:
+            return None
+        kind = 'unsupported_version' if _UNSUPPORTED_VERSION.search(text) else 'message'
+        return {'window': window, 'text': text[:TWS_DIALOG_TEXT_LIMIT], 'kind': kind}
+    return None
+
+
+def tws_dialog_status(dialog: dict[str, str] | None) -> tuple[str, str] | None:
+    """Fase e messaggio per l'utente a partire da un dialogo aperto di IB Gateway."""
+    if not dialog:
+        return None
+    if dialog['kind'] == 'unsupported_version':
+        version = _UNSUPPORTED_VERSION.search(dialog['text'])
+        label = f" ({version.group('version').rstrip('.,')})" if version and version.group('version') else ''
+        return 'error', (
+            f"Interactive Brokers non accetta piu' la versione di IB Gateway installata{label}. "
+            "Non dipende dalle tue credenziali: la piattaforma va aggiornata, contatta il supporto."
+        )
+    return 'login', f"IB Gateway mostra un messaggio da confermare: \u00ab{dialog['text']}\u00bb. Apri TWS per rispondere."
+
+
 def tws_phase(status: str, runtime_status: str, logs: dict[str, str], *, api_ready: bool = False) -> tuple[str, str]:
     if runtime_status in {'exited', 'dead'}:
         return 'error', 'Il processo IB Gateway si e\' arrestato.'
     if status == 'connected' and runtime_status == 'running':
         return 'connected', 'Connessione Interactive Brokers pronta.'
+    dialog = tws_dialog_status(tws_open_dialog(logs)) if runtime_status == 'running' else None
+    if dialog and (dialog[0] == 'error' or status in {'awaiting_auth', 'error'}):
+        return dialog
     if status == 'error':
         return 'error', 'Connessione non riuscita. Consulta i log per i dettagli.'
     if status == 'disconnected' and runtime_status != 'running':
