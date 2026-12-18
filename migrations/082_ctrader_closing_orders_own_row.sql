@@ -69,7 +69,9 @@ BEGIN
            'market',
            sum(m.quantity),
            sum(m.quantity),
-           sum(m.price * m.quantity) / nullif(sum(m.quantity), 0),
+           -- a single fill keeps its exact price (no float residue from the average)
+           CASE WHEN count(*) = 1 THEN min(m.price)
+                ELSE sum(m.price * m.quantity) / nullif(sum(m.quantity), 0) END,
            nullif(sum(coalesce(m.commission, 0)), 0),
            'filled',
            'Observed in broker fill event',
@@ -112,7 +114,8 @@ BEGIN
         updated_at     = now()
     FROM (
         SELECT f.order_id,
-               sum(f.price * f.quantity) / nullif(sum(f.quantity), 0) AS avg_price,
+               CASE WHEN count(*) = 1 THEN min(f.price)
+                    ELSE sum(f.price * f.quantity) / nullif(sum(f.quantity), 0) END AS avg_price,
                max(f.fill_time)                                       AS last_fill
         FROM fills f
         WHERE f.order_id IN (SELECT entry_order_id FROM _misfiled)
