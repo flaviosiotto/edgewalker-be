@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock
 
-from app.services.tws_diagnostics import redact_tws_logs, tws_exit_message, tws_open_dialog, tws_phase
+from app.services.tws_diagnostics import redact_tws_logs, tws_exit_message, tws_open_dialog, tws_phase, tws_session_elsewhere
 
 
 class TwsDiagnosticsTests(unittest.TestCase):
@@ -93,6 +93,25 @@ class TwsDiagnosticsTests(unittest.TestCase):
         self.assertEqual(tws_phase('awaiting_auth', 'running', {'ibc': log}, api_ready=True)[0], 'login')
         frame = log.replace('for dialog entitled', 'for frame entitled')
         self.assertIsNone(tws_open_dialog({'ibc': frame}))
+
+    # Righe del log IBC del 30/12/2026, quando l'app IBKR ha aperto una sessione
+    # con lo stesso utente del gateway.
+    SESSION_ELSEWHERE_LOG = (
+        '2026-12-30 20:48:54:000 IBC: Login has completed\n'
+        '2026-12-30 21:03:52:003 IBC: detected frame entitled: Connecting to server...; event=Focused\n'
+        '2026-12-30 21:03:52:318 IBC: detected dialog entitled: Existing session detected; event=Opened\n'
+        '2026-12-30 21:03:52:319 IBC: User must choose whether to continue with this session (scenario 1)\n'
+        '2026-12-30 21:03:52:327 IBC: detected frame entitled: Attempt 2: Authenticating...; event=Lost focus\n'
+        '2026-12-30 21:03:52:327 IBC: detected dialog entitled: Existing session detected; event=Activated\n'
+        '2026-12-30 21:03:52:328 IBC: detected dialog entitled: Existing session detected; event=Focused\n'
+    )
+
+    def test_session_opened_elsewhere_is_recognised_while_its_dialog_is_open(self):
+        self.assertTrue(tws_session_elsewhere({'ibc': self.SESSION_ELSEWHERE_LOG}))
+        closed = self.SESSION_ELSEWHERE_LOG + '2026-12-30 21:05:00:000 IBC: detected dialog entitled: Existing session detected; event=Closed\n'
+        self.assertFalse(tws_session_elsewhere({'ibc': closed}))
+        self.assertFalse(tws_session_elsewhere({'ibc': '2026-12-30 20:48:54:000 IBC: Login has completed\n'}))
+        self.assertFalse(tws_session_elsewhere({}))
 
     def test_disconnected_runtime_is_not_starting(self):
         self.assertEqual(tws_phase('disconnected', 'missing', {})[0], 'stopped')

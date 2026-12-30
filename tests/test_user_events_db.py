@@ -204,3 +204,29 @@ def test_list_filters_detail_and_retention(session, tenant):
     session.commit()
     assert ue.purge_old(session) == 1
     assert len(ue.list_events(session, user.id)) == 2
+
+
+def test_option_expiry_is_recorded_once_per_contract(session, tenant, app_engine, monkeypatch):
+    from contextlib import contextmanager
+
+    import app.db.database as database
+    from app.services import ledger_events as le
+
+    @contextmanager
+    def _ctx():
+        with Session(app_engine, expire_on_commit=False) as s:
+            yield s
+
+    monkeypatch.setattr(database, "get_session_context", _ctx)
+    user, _conn, acc = tenant
+    expiry = {"symbol": "mnqh7-261230-27600-c", "underlying": "MNQH7", "side": "long", "quantity": 1.0,
+              "outcome": "exercised", "underlying_change": 1.0, "expected_delivery": 1.0}
+
+    assert le.record_option_expiries(user.id, acc.id, [expiry]) == 1
+    assert le.record_option_expiries(user.id, acc.id, [{**expiry, "outcome": "lapsed"}]) == 0
+
+    (row,) = [r for r in _events(session, user.id) if r.type == "option.expired"]
+    assert row.entity_type == "account" and row.entity_id == acc.id
+    assert row.entity_name == "MNQH7-261230-27600-C" and row.severity == "info"
+    assert row.message == "Esercitata: +1 MNQH7"
+    assert row.data["outcome"] == "exercised" and row.links["ui"] == "/options"

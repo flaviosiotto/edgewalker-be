@@ -47,6 +47,8 @@ class UserEventType(str, Enum):
     LIVE_STOPPED = "live.stopped"
     STUDIO_RUN_SUCCEEDED = "studio.run.succeeded"
     STUDIO_RUN_FAILED = "studio.run.failed"
+    # An option the broker removed from the positions after it stopped trading.
+    OPTION_EXPIRED = "option.expired"
 
 
 SEVERITY: dict[UserEventType, str] = {
@@ -61,6 +63,7 @@ SEVERITY: dict[UserEventType, str] = {
     UserEventType.LIVE_STOPPED: "info",
     UserEventType.STUDIO_RUN_SUCCEEDED: "success",
     UserEventType.STUDIO_RUN_FAILED: "error",
+    UserEventType.OPTION_EXPIRED: "info",
 }
 
 ENTITY_OF: dict[UserEventType, str] = {
@@ -75,6 +78,7 @@ ENTITY_OF: dict[UserEventType, str] = {
     UserEventType.LIVE_STOPPED: "live",
     UserEventType.STUDIO_RUN_SUCCEEDED: "studio_run",
     UserEventType.STUDIO_RUN_FAILED: "studio_run",
+    UserEventType.OPTION_EXPIRED: "account",
 }
 
 

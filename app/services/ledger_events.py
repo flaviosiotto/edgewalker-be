@@ -59,6 +59,9 @@ class LedgerEvent:
     broker_account: str
     connection_id: int | None
     symbol: str
+    # Options the broker removed after they stopped trading, as the
+    # order-aggregator read them from the positions (runtime shared.option_expiry).
+    option_expiries: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(slots=True)
@@ -117,7 +120,66 @@ def parse_ledger_event(fields: dict[str, Any]) -> LedgerEvent | None:
         broker_account=str(payload.get("broker_account") or "").strip(),
         connection_id=connection_id,
         symbol=str(payload.get("symbol") or "").strip().upper(),
+        option_expiries=tuple(
+            item for item in (payload.get("option_expiries") or []) if isinstance(item, dict) and item.get("symbol")
+        ) if isinstance(payload.get("option_expiries"), list) else (),
     )
+
+
+_EXPIRY_OUTCOMES = {"exercised", "assigned", "lapsed", "unknown"}
+
+
+def _quantity_text(value: Any) -> str:
+    try:
+        return f"{float(value):+g}"
+    except (TypeError, ValueError):
+        return "?"
+
+
+def option_expiry_message(expiry: dict[str, Any]) -> str:
+    """One line with what the positions showed, measures included."""
+    outcome = str(expiry.get("outcome") or "unknown")
+    underlying = str(expiry.get("underlying") or "sottostante")
+    change = _quantity_text(expiry.get("underlying_change"))
+    if outcome == "exercised":
+        return f"Esercitata: {change} {underlying}"
+    if outcome == "assigned":
+        return f"Assegnata: {change} {underlying}"
+    if outcome == "lapsed":
+        return f"Uscita dalle posizioni senza variazioni su {underlying}"
+    return (
+        f"Uscita dalle posizioni; {underlying} è variato di {change}, "
+        f"la consegna attesa era {_quantity_text(expiry.get('expected_delivery'))}"
+    )
+
+
+def record_option_expiries(user_id: int, account_id: int, expiries: Iterable[dict[str, Any]]) -> int:
+    """One user event per expired option; a contract is recorded once per account."""
+    from app.db.database import get_session_context
+    from app.services import user_events
+
+    recorded = 0
+    with get_session_context() as session:
+        for expiry in expiries:
+            symbol = str(expiry.get("symbol") or "").strip().upper()
+            if not symbol:
+                continue
+            outcome = str(expiry.get("outcome") or "unknown")
+            data = {**expiry, "symbol": symbol, "account_id": account_id,
+                    "outcome": outcome if outcome in _EXPIRY_OUTCOMES else "unknown"}
+            row = user_events.record(
+                session,
+                user_id=user_id,
+                event_type=user_events.UserEventType.OPTION_EXPIRED,
+                entity_id=account_id,
+                entity_name=symbol,
+                message=option_expiry_message(data),
+                data=data,
+                links={"ui": "/options"},
+                dedupe_key=f"option-expiry:{account_id}:{symbol}",
+            )
+            recorded += 1 if row is not None else 0
+    return recorded
 
 
 def coalesce_changes(resolved: Iterable[tuple[LedgerEvent, tuple[int, int]]]) -> list[LedgerChange]:
@@ -257,6 +319,12 @@ async def relay_once(redis_client: Any, resolver: AccountResolver, consumer: str
                 logger.debug("ledger event without a resolvable account: %s", event)
                 continue
             resolved.append((event, target))
+            if event.option_expiries:
+                account_id, user_id = target
+                try:
+                    await asyncio.to_thread(record_option_expiries, user_id, account_id, event.option_expiries)
+                except Exception as exc:  # noqa: BLE001 - the push must go on
+                    logger.warning("option expiry events not recorded for account %s: %s", account_id, exc)
     if not resolved:
         return 0
     return await publish_changes(redis_client, coalesce_changes(resolved))

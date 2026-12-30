@@ -173,3 +173,34 @@ def test_resolver_by_internal_account_id_and_by_broker_account(tenant, app_engin
     assert asyncio.run(resolver.resolve(orphan)) is None
     # Second call is served by the cache (no DB): same answer.
     assert asyncio.run(resolver.resolve(by_id)) == expected
+
+
+# ── Option expiries carried by a positions snapshot ─────────────────────
+
+
+EXPIRY = {
+    "symbol": "MNQH7-261230-27600-C", "underlying": "MNQH7", "side": "long", "quantity": 1.0,
+    "outcome": "exercised", "underlying_change": 1.0, "expected_delivery": 1.0,
+    "trading_ends_at": "2026-12-30T21:00:00+00:00", "observed_at": "2026-12-30T22:15:00+00:00",
+}
+
+
+def test_parse_keeps_the_option_expiries_of_a_snapshot():
+    event = le.parse_ledger_event(_fields(le.LEDGER_PROJECTED_EVENT, {
+        "kind": "position", "account_id": 2, "symbol": "", "connection_id": "4",
+        "option_expiries": [EXPIRY, "junk", {"outcome": "lapsed"}],
+    }))
+    assert event is not None and event.option_expiries == (EXPIRY,)
+    plain = le.parse_ledger_event(_fields(le.LEDGER_PROJECTED_EVENT, {"kind": "position", "account_id": 2}))
+    assert plain is not None and plain.option_expiries == ()
+
+
+@pytest.mark.parametrize("change, expected", [
+    ({}, "Esercitata: +1 MNQH7"),
+    ({"outcome": "assigned", "underlying_change": -2.0}, "Assegnata: -2 MNQH7"),
+    ({"outcome": "lapsed", "underlying_change": 0.0}, "Uscita dalle posizioni senza variazioni su MNQH7"),
+    ({"outcome": "unknown", "underlying_change": 3.0},
+     "Uscita dalle posizioni; MNQH7 è variato di +3, la consegna attesa era +1"),
+])
+def test_option_expiry_message_states_what_the_positions_showed(change, expected):
+    assert le.option_expiry_message({**EXPIRY, **change}) == expected

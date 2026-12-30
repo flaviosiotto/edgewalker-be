@@ -130,6 +130,31 @@ def tws_open_dialog(logs: dict[str, str], *, include_closed: bool = False) -> di
     return None
 
 
+# IBC riconosce da solo il dialogo "Existing session detected" (lo stesso
+# utente IBKR ha aperto una sessione da un'altra applicazione) e ne scrive
+# solo gli eventi, senza la struttura della finestra. Finche' resta aperto IB
+# Gateway non ha collegamento con IBKR: lato TWS API si vede un 1100 qualsiasi.
+_SESSION_ELSEWHERE_WINDOW = 'detected dialog entitled: Existing session detected; event='
+TWS_SESSION_ELSEWHERE_MESSAGE = (
+    "Sessione Interactive Brokers aperta da un'altra applicazione con lo stesso utente "
+    "(app IBKR, TWS o Client Portal): IB Gateway resta scollegato finche' quella sessione e' aperta. "
+    "Chiudila e riconnetti."
+)
+
+
+def tws_session_elsewhere(logs: dict[str, str]) -> bool:
+    """True se il dialogo "Existing session detected" risulta ancora aperto.
+
+    Vale l'ultimo evento del dialogo nel log IBC: aperto (Opened, Activated,
+    Focused...) finche' non compare ``event=Closed``.
+    """
+    lines = (logs.get('ibc') or logs.get('launcher') or '').splitlines()
+    for line in reversed(lines):
+        if _SESSION_ELSEWHERE_WINDOW in line:
+            return not line.rstrip().endswith('event=Closed')
+    return False
+
+
 def tws_dialog_status(dialog: dict[str, str] | None) -> tuple[str, str] | None:
     """Fase e messaggio per l'utente a partire da un dialogo aperto di IB Gateway."""
     if not dialog:

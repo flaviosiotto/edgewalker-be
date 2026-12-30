@@ -34,7 +34,16 @@ from sqlmodel import Session, select
 from app.db.database import get_session_context
 from app.models.connection import Account, Connection, ConnectionStatus, AccountSnapshot
 from app.services.broker_connectors.base import ConnectorResult, DiscoveredAccount
-from app.services.tws_diagnostics import read_tws_logs, redact_tws_logs, tws_dialog_status, tws_exit_message, tws_open_dialog, tws_phase
+from app.services.tws_diagnostics import (
+    TWS_SESSION_ELSEWHERE_MESSAGE,
+    read_tws_logs,
+    redact_tws_logs,
+    tws_dialog_status,
+    tws_exit_message,
+    tws_open_dialog,
+    tws_phase,
+    tws_session_elsewhere,
+)
 from app.services.tws_launch_service import (
     clear_tws_launch_session,
     create_tws_launch_url,
@@ -2152,9 +2161,20 @@ class ConnectionManager:
                     else ConnectionStatus.DISCONNECTED
                 )
 
+        # A link lost because the same IBKR user opened a session elsewhere
+        # looks like any other loss from the TWS API: only IB Gateway's own
+        # log names the reason.
+        if (
+            broker_type == "ibkr"
+            and actual in {ConnectionStatus.DEGRADED, ConnectionStatus.DISCONNECTED}
+            and container is not None and container.status == "running"
+            and await self._tws_session_elsewhere(connection_id)
+        ):
+            actual_message = TWS_SESSION_ELSEWHERE_MESSAGE
+
         status_changed = actual.value != stored_status
         message_changed = False
-        if actual == ConnectionStatus.DEGRADED:
+        if actual == ConnectionStatus.DEGRADED or actual_message == TWS_SESSION_ELSEWHERE_MESSAGE:
             with get_session_context() as session:
                 conn = session.get(Connection, connection_id)
                 message_changed = conn is not None and conn.status_message != actual_message
@@ -2183,6 +2203,21 @@ class ConnectionManager:
         # the connection status.
 
         return actual.value
+
+    async def _tws_session_elsewhere(self, connection_id: int) -> bool:
+        """True when IB Gateway shows the "Existing session detected" dialog. Never raises."""
+        try:
+            tws_container = await asyncio.to_thread(self._get_tws_container, connection_id)
+            if tws_container is None or tws_container.status != "running":
+                return False
+            with get_session_context() as session:
+                conn = session.get(Connection, connection_id)
+                config = dict(conn.config or {}) if conn is not None else {}
+            logs = await asyncio.to_thread(read_tws_logs, tws_container, config)
+            return tws_session_elsewhere(logs)
+        except Exception as exc:  # noqa: BLE001 — a diagnostic must not break the health probe
+            logger.debug("TWS session check failed for connection %s: %s", connection_id, exc)
+            return False
 
     async def check_all_connected(self) -> None:
         """Probe every connection currently marked as 'connected'."""
