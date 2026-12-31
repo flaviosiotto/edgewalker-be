@@ -22,6 +22,7 @@ from app.schemas.chat import ChatRead
 from app.services.chat_ask_service import answer_ask, close_ask, open_ask, read_pending_ask, wait_answer
 from app.services.chat_realtime import subscribe, unsubscribe
 from app.services.studio_chat_service import get_or_create_studio_chat
+from app.services.options_chat_service import get_or_create_options_chat
 from app.services.chat_service import (
     ASKER_KINDS,
     get_chat_session_id,
@@ -67,6 +68,20 @@ router = APIRouter(prefix="/chats", tags=["chats"])
 # rejects runner-delegated tokens before any endpoint dependency runs, so an
 # endpoint declared there can never be reached by the strategy-runner.
 runner_router = APIRouter(prefix="/chats", tags=["chats"])
+
+
+@router.get("/options", response_model=ChatRead)
+def get_options_chat_endpoint(
+    account_id: int = Query(..., description="Account the Options page is on"),
+    underlying: str = Query(..., min_length=1, max_length=64, description="Option underlying, e.g. MNQZ6"),
+    agent_id: int | None = Query(None, description="Agent to talk to; omitted = the one the chat already has"),
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_active_user),
+):
+    """The chat of the Options page for an account and an underlying (created
+    on first use). 409 when no agent is given and the chat has none, or when
+    the agent cannot read market data (tool policy, external)."""
+    return get_or_create_options_chat(session, current_user.id, account_id=account_id, underlying=underlying, agent_id=agent_id)
 
 
 @router.get("/studio/{studio_id}", response_model=ChatRead)

@@ -23,6 +23,8 @@ class ChatRead(BaseModel):
     user_id: Optional[int]
     strategy_id: Optional[int]
     studio_id: Optional[int] = None
+    options_account_id: Optional[int] = None
+    options_underlying: Optional[str] = None
     nome: str
     descrizione: Optional[str]
     chat_type: Chat.ChatType

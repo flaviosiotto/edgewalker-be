@@ -192,6 +192,19 @@ class Chat(SQLModel, table=True):
         description="Studio della chat (chat dello Studio); FK solo nella migrazione 072",
     )
 
+    # Chat of the Options page (migr. 084): bound to an account and an option
+    # underlying; agent-svc routes it to the "options" scope.
+    options_account_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(Integer, ForeignKey("accounts.id", ondelete="CASCADE"), nullable=True, index=True),
+        description="Account of the Options page chat",
+    )
+    options_underlying: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description="Option underlying of the Options page chat, e.g. MNQZ6",
+    )
+
     nome: str = Field(max_length=255, description="Nome della chat")
     descrizione: Optional[str] = Field(
         default=None,
@@ -207,6 +220,7 @@ class Chat(SQLModel, table=True):
         LIVE = "live"
         BACKTEST = "backtest"
         STUDIO = "studio"
+        OPTIONS = "options"
 
     chat_type: "Chat.ChatType" = Field(
         sa_column=Column(
@@ -214,7 +228,7 @@ class Chat(SQLModel, table=True):
             nullable=False,
             server_default="user",
         ),
-        description="Tipo chat: user|system|strategy|generic|live|backtest|studio",
+        description="Tipo chat: user|system|strategy|generic|live|backtest|studio|options",
     )
     created_at: datetime = Field(default_factory=datetime.now, description="Timestamp di creazione")
 
