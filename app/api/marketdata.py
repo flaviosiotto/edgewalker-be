@@ -16,7 +16,7 @@ from app.schemas.marketdata import (
     AssetType,
 )
 from app.schemas.watchlist import SymbolCatalogResponse
-from app.schemas.options import OptionPayoffRequest, OptionPayoffResponse
+from app.schemas.options import OptionPayoffRequest, OptionPayoffResponse, OptionStrategyCatalogue
 from app.services.indicator_registry import (
     get_all_indicators,
     get_indicator_by_name,
@@ -302,6 +302,17 @@ def option_payoff_endpoint(
         return compute_payoff(request)
     except OptionPayoffError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get("/options/strategies", response_model=OptionStrategyCatalogue)
+def option_strategies_endpoint(current_user: User = Depends(get_current_active_user)):
+    """The named option strategies of the platform, the same catalogue the
+    agent uses: geometry on the listed strikes (right, side, strikes from the
+    money, contracts), no prices. Names are market terms and are not
+    translated; ``group`` is a key the client localises."""
+    from edgewalker_platform.option_strategies import STRATEGY_GROUPS, STRATEGY_TEMPLATES
+
+    return {"groups": list(STRATEGY_GROUPS), "templates": [template.to_dict() for template in STRATEGY_TEMPLATES]}
 
 
 @router.get("/indicators", response_model=IndicatorsListResponse)

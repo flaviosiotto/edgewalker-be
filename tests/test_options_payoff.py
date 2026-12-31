@@ -291,3 +291,97 @@ def test_route_needs_the_authenticated_user_and_stays_clear_of_the_edge_prefixes
     api = FastAPI()
     api.include_router(router)
     assert TestClient(api).post(URL, json=body([leg()])).status_code == 401
+
+
+# ── Price × date table, summary at the nearest expiry, catalogue ──
+
+def test_price_by_date_table(client):
+    instants = [VALUATION, VALUATION + timedelta(days=15), DEC_CUT]
+    legs = [leg(DEC, "buy", 1, price=400.0, iv=0.20), leg(DEC_HIGH, "sell", 1, price=180.0, iv=0.19)]
+    resp = client.post(URL, json=body(legs, valuation_instants=[i.isoformat() for i in instants]))
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    grid = data["grid"]
+    assert len(grid["valuation_at"]) == 3 and [len(row) for row in grid["values"]] == [len(GRID)] * 3
+    assert grid["values"][0] == pytest.approx(data["values"])           # first column = the curve at valuation_at
+    # Last column is the expiry: plain arithmetic.
+    assert grid["values"][2] == pytest.approx([
+        2.0 * ((max(f - 21500, 0) - 400.0) - (max(f - 22000, 0) - 180.0)) for f in GRID
+    ])
+    t = years(DEC_CUT, instants[1])
+    assert grid["values"][1][2] == pytest.approx(2.0 * (
+        (pricing.black76_price(21500.0, 21500, t, 0.20, "C") - 400.0) - (pricing.black76_price(21500.0, 22000, t, 0.19, "C") - 180.0)
+    ))
+    # No instants asked: no table.
+    assert client.post(URL, json=body(legs)).json()["grid"] is None
+
+
+def test_table_instants_are_validated(client):
+    past = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+    resp = client.post(URL, json=body([leg()], valuation_instants=[past]))
+    assert resp.status_code == 400 and "valuation_instants" in resp.json()["detail"]
+    many = [(VALUATION + timedelta(hours=i)).isoformat() for i in range(25)]
+    assert client.post(URL, json=body([leg()], valuation_instants=many)).status_code == 422
+
+
+def test_summary_of_a_vertical_spread_is_exact(client):
+    data = client.post(URL, json=body([
+        leg(DEC, "buy", 2, price=400.0, iv=0.20), leg(DEC_HIGH, "sell", 2, price=180.0, iv=0.19),
+    ])).json()
+    summary = data["summary"]
+    assert summary["method"] == "expiry" and summary["price_range"] is None
+    assert summary["net_premium"] == pytest.approx(2 * 2.0 * 220.0)
+    assert summary["max_loss"] == pytest.approx(-880.0) and summary["max_profit"] == pytest.approx(2 * 2.0 * 280.0)
+    assert summary["unlimited_profit"] is False and summary["unlimited_loss"] is False
+    assert summary["break_evens"] == pytest.approx([21720.0])
+    t = years(DEC_CUT)
+    # The volatility of the distribution is the leg closest to the money.
+    assert summary["probability_iv"] == 0.20 and summary["probability_iv_symbol"] == DEC
+    assert summary["probability_of_profit"] == pytest.approx(1 - pricing.probability_below(SPOT, 21720.0, t, 0.20))
+    assert summary["expected_move"] == pytest.approx(SPOT * 0.20 * t ** 0.5)
+    assert summary["at"].startswith("2029-12-21T21:00:00")
+
+
+def test_summary_says_unlimited_and_follows_the_iv_shift(client):
+    short = client.post(URL, json=body([leg(DEC, "sell", 1, price=400.0, iv=0.20)], iv_shift=5)).json()["summary"]
+    assert short["unlimited_loss"] is True and short["max_loss"] is None and short["max_profit"] == pytest.approx(800.0)
+    assert short["probability_iv"] == pytest.approx(0.25)
+    assert short["net_premium"] == pytest.approx(-800.0)
+
+
+def test_summary_of_a_calendar_reads_the_model_at_the_nearest_expiry(client):
+    data = client.post(URL, json=body([
+        leg(DEC, "sell", 1, price=400.0, iv=0.20), leg(JAN, "buy", 1, price=520.0, iv=0.20),
+    ])).json()
+    summary = data["summary"]
+    assert summary["method"] == "model_at_nearest_expiry"
+    low, high = summary["price_range"]
+    assert low < SPOT < high
+    assert len(summary["break_evens"]) == 2 and summary["break_evens"][0] < 21500 < summary["break_evens"][1]
+    # A calendar earns the most with the price on its strike at the near expiry.
+    far_t = (JAN_CUT - DEC_CUT).total_seconds() / (365 * 86_400)
+    peak = 2.0 * (pricing.black76_price(21500.0, 21500, far_t, 0.20, "C") - 520.0 + 400.0)
+    assert summary["max_profit"] == pytest.approx(peak, rel=2e-3)
+    assert summary["unlimited_profit"] is False and summary["unlimited_loss"] is False
+    assert 0 < summary["probability_of_profit"] < 1
+
+
+def test_summary_without_time_left_has_no_probability(client):
+    data = client.post(URL, json=body([leg(DEC, "buy", 1, price=400.0, iv=0.20)], valuation_at=(DEC_CUT + timedelta(hours=1)).isoformat())).json()
+    summary = data["summary"]
+    assert summary["probability_of_profit"] is None and summary["expected_move"] is None
+    assert summary["max_loss"] == pytest.approx(-800.0)
+    # Nothing priced: no summary.
+    none = client.post(URL, json=body([leg(DEC, price=None, iv=None, mark=None)])).json()
+    assert none["summary"] is None and none["grid"] is None
+
+
+def test_strategy_catalogue(client):
+    resp = client.get("/marketdata/options/strategies")
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["groups"] == ["bullish", "bearish", "neutral", "volatility", "calendar"]
+    condor = next(t for t in data["templates"] if t["id"] == "iron-condor")
+    assert condor["name"] == "Iron condor" and condor["group"] == "neutral"
+    assert [(l["side"], l["right"], l["offset"]) for l in condor["legs"]] == [("buy", "P", -2), ("sell", "P", -1), ("sell", "C", 1), ("buy", "C", 2)]
+    assert any(l["far"] for t in data["templates"] if t["id"] == "call-calendar" for l in t["legs"])

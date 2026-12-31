@@ -17,6 +17,7 @@ MAX_LEGS = 50
 MIN_GRID_POINTS = 2
 MAX_GRID_POINTS = 401
 MAX_IV_SHIFT_POINTS = 100.0
+MAX_VALUATION_INSTANTS = 24
 
 
 class OptionPayoffLeg(BaseModel):
@@ -67,6 +68,10 @@ class OptionPayoffRequest(BaseModel):
     as_of: Optional[datetime] = Field(
         None, description="Instant the marks and the underlying price refer to (default: now); used to imply IVs",
     )
+    valuation_instants: Optional[list[datetime]] = Field(
+        None, max_length=MAX_VALUATION_INSTANTS,
+        description="Instants of the price × date table: the P&L over the price grid at each of them. Not in the past",
+    )
 
     @field_validator("underlying_prices")
     @classmethod
@@ -107,6 +112,44 @@ class OptionPayoffExcluded(BaseModel):
     message: str
 
 
+class OptionPayoffGrid(BaseModel):
+    """P&L over the price grid at each requested instant: ``values[i][j]`` is
+    the P&L at ``valuation_at[i]`` and ``underlying_prices[j]``."""
+
+    valuation_at: list[datetime]
+    values: list[list[float]]
+
+
+class OptionPayoffSummary(BaseModel):
+    """The set at its nearest expiry, and the model probabilities up to it.
+
+    ``method`` says how the extremes and break-evens were found: ``expiry``
+    is exact arithmetic (every leg on one expiry); ``model_at_nearest_expiry``
+    values the later legs with the model at the nearest expiry and reads the
+    curve on ``price_range`` — its extremes are those of that range.
+    """
+
+    at: datetime
+    method: Literal["expiry", "model_at_nearest_expiry"]
+    # > 0 net debit (paid), < 0 net credit (received).
+    net_premium: float
+    # Null with the matching ``unlimited_*`` true.
+    max_profit: Optional[float]
+    max_loss: Optional[float]
+    unlimited_profit: bool
+    unlimited_loss: bool
+    break_evens: list[float]
+    price_range: Optional[list[float]]
+    # Lognormal of the model from ``valuation_at`` to ``at``, with one
+    # volatility: the IV of the leg closest to the money on the nearest expiry.
+    # Null when that expiry has passed at ``valuation_at`` or no leg has an IV.
+    probability_of_profit: Optional[float]
+    probability_iv: Optional[float]
+    probability_iv_symbol: Optional[str]
+    # One standard deviation of the underlying up to ``at``, in price points.
+    expected_move: Optional[float]
+
+
 class OptionPayoffUnits(BaseModel):
     values: str = "currency"
     delta: str = "currency per 1 point of underlying"
@@ -133,4 +176,30 @@ class OptionPayoffResponse(BaseModel):
     net_greeks: Optional[OptionPayoffGreeks]
     per_leg: list[OptionPayoffLegResult]
     excluded: list[OptionPayoffExcluded]
+    # Present when ``valuation_instants`` was sent and a leg could be valued.
+    grid: Optional[OptionPayoffGrid] = None
+    # Null when no leg could be valued.
+    summary: Optional[OptionPayoffSummary] = None
     units: OptionPayoffUnits = Field(default_factory=OptionPayoffUnits)
+
+
+class OptionStrategyTemplateLeg(BaseModel):
+    side: Literal["buy", "sell"]
+    right: Literal["C", "P"]
+    offset: int
+    quantity: int
+    far: bool
+
+
+class OptionStrategyTemplate(BaseModel):
+    id: str
+    name: str
+    group: str
+    legs: list[OptionStrategyTemplateLeg]
+
+
+class OptionStrategyCatalogue(BaseModel):
+    """The named strategies of the platform (``edgewalker_platform.option_strategies``)."""
+
+    groups: list[str]
+    templates: list[OptionStrategyTemplate]

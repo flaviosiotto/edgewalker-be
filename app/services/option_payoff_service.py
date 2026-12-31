@@ -29,10 +29,15 @@ from edgewalker_platform.option_pricing import (
     MODEL_BLACK76,
     PositionLeg,
     black76_price,
+    break_evens_on_grid,
+    expected_move,
     expiry_instant,
+    expiry_pnl,
+    expiry_profile,
     implied_volatility,
     position_greeks,
     position_pnl,
+    probability_of_profit,
     year_fraction,
 )
 from edgewalker_platform.options import OptionContract
@@ -47,6 +52,13 @@ IV_FLOOR = 0.001
 # Flat rate of the model. Zero in this phase: premiums of futures options are
 # quoted against the future itself and the discounting is second order.
 RATE = 0.0
+
+
+# A set on several expiries has no closed form at the nearest one: its curve
+# is read on this many prices, this many standard deviations around the spot.
+SUMMARY_GRID_POINTS = 801
+SUMMARY_GRID_SIGMAS = 6.0
+SUMMARY_GRID_MIN_SPAN = 0.2
 
 
 class OptionPayoffError(ValueError):
@@ -69,6 +81,63 @@ def _excluded(index: int, leg: OptionPayoffLeg, reason: str, message: str) -> di
     return {"index": index, "symbol": leg.symbol, "reason": reason, "message": message}
 
 
+def _summary(priced: list[PositionLeg], spot: float, valuation_at: datetime) -> dict[str, Any]:
+    """The set at its nearest expiry: premium balance, extremes, break-evens,
+    and the model probability of ending in profit from ``valuation_at``."""
+    nearest = min(leg.contract.expiry for leg in priced)
+    at = expiry_instant(nearest)
+    remaining = year_fraction(valuation_at, nearest)
+    # One volatility for the distribution: the leg on the nearest expiry closest to the money.
+    near_legs = [leg for leg in priced if leg.contract.expiry == nearest and leg.iv is not None]
+    reference = min(near_legs, key=lambda leg: abs(float(leg.contract.strike) - spot), default=None)
+    sigma = reference.iv if reference is not None and remaining > 0 else None
+    net_premium = sum(leg.scale * float(leg.entry_price) for leg in priced)  # type: ignore[arg-type]
+
+    if all(leg.contract.expiry == nearest for leg in priced):
+        profile = expiry_profile(priced)
+        method = "expiry"
+        max_profit, max_loss = profile.max_profit, profile.max_loss
+        unlimited_profit, unlimited_loss = max_profit is None, max_loss is None
+        break_evens = list(profile.break_evens)
+        price_range = None
+
+        def pnl_at(price: float) -> float:
+            return expiry_pnl(priced, [price])[0]
+    else:
+        method = "model_at_nearest_expiry"
+        vol = sigma if sigma is not None else max((leg.iv or 0.0) for leg in priced)
+        span = max(SUMMARY_GRID_MIN_SPAN, SUMMARY_GRID_SIGMAS * vol * math.sqrt(max(remaining, 0.0)))
+        low, high = spot * math.exp(-span), spot * math.exp(span)
+        step = (high - low) / (SUMMARY_GRID_POINTS - 1)
+        # The curve has a corner on every strike of the expiring legs: the strikes are sampled too.
+        strikes = {float(leg.contract.strike) for leg in priced if low < float(leg.contract.strike) < high}
+        prices = sorted({low + step * i for i in range(SUMMARY_GRID_POINTS)} | strikes)
+        curve = position_pnl(priced, prices, at, rate=RATE)
+        max_profit, max_loss = max(curve), min(curve)
+        unlimited_profit = unlimited_loss = False
+        break_evens = break_evens_on_grid(prices, curve)
+        price_range = [low, high]
+
+        def pnl_at(price: float) -> float:
+            return position_pnl(priced, [price], at, rate=RATE)[0]
+
+    return {
+        "at": at,
+        "method": method,
+        "net_premium": net_premium,
+        "max_profit": max_profit,
+        "max_loss": max_loss,
+        "unlimited_profit": unlimited_profit,
+        "unlimited_loss": unlimited_loss,
+        "break_evens": break_evens,
+        "price_range": price_range,
+        "probability_of_profit": None if sigma is None else probability_of_profit(pnl_at, break_evens, spot, remaining, sigma),
+        "probability_iv": sigma,
+        "probability_iv_symbol": reference.contract.symbol if sigma is not None and reference is not None else None,
+        "expected_move": None if sigma is None else expected_move(spot, remaining, sigma),
+    }
+
+
 def compute_payoff(request: OptionPayoffRequest, *, now: datetime | None = None) -> dict[str, Any]:
     """Value the legs at ``valuation_at`` over the price grid.
 
@@ -84,6 +153,13 @@ def compute_payoff(request: OptionPayoffRequest, *, now: datetime | None = None)
         )
     if as_of > now + CLOCK_TOLERANCE:
         raise OptionPayoffError(f"as_of {as_of.isoformat()} is in the future (server time {now.isoformat()})")
+
+    instants = [_utc(instant, now) for instant in request.valuation_instants or []]
+    for instant in instants:
+        if instant < now - CLOCK_TOLERANCE:
+            raise OptionPayoffError(
+                f"valuation_instants: {instant.isoformat()} is in the past (server time {now.isoformat()})"
+            )
 
     contracts = [OptionContract.from_symbol(leg.symbol) for leg in request.legs]
     underlyings = sorted({contract.underlying for contract in contracts})
@@ -160,7 +236,16 @@ def compute_payoff(request: OptionPayoffRequest, *, now: datetime | None = None)
     values: list[float] = []
     pnl: float | None = None
     net_greeks: dict[str, float] | None = None
+    grid: dict[str, Any] | None = None
+    summary: dict[str, Any] | None = None
     if priced:
+        if instants:
+            # Volatilities are the ones chosen at ``valuation_at``: only the clock moves along the table.
+            grid = {
+                "valuation_at": instants,
+                "values": [position_pnl(priced, request.underlying_prices, instant, rate=RATE) for instant in instants],
+            }
+        summary = _summary(priced, spot, valuation_at)
         values = position_pnl(priced, request.underlying_prices, valuation_at, rate=RATE)
         pnl = position_pnl(priced, [spot], valuation_at, rate=RATE)[0]
         greeks = position_greeks(priced, spot, valuation_at, rate=RATE)
@@ -181,4 +266,6 @@ def compute_payoff(request: OptionPayoffRequest, *, now: datetime | None = None)
         "net_greeks": net_greeks,
         "per_leg": per_leg,
         "excluded": excluded,
+        "grid": grid,
+        "summary": summary,
     }
