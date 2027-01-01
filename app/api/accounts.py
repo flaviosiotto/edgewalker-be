@@ -471,6 +471,44 @@ def list_account_positions_endpoint(
     return reads
 
 
+@router.get("/{account_id}/option-history")
+def account_option_history_endpoint(
+    account_id: int,
+    underlying: str = Query(min_length=1, max_length=64),
+    from_ts: str | None = Query(default=None, description="ISO 8601 or epoch ms"),
+    to_ts: str | None = Query(default=None, description="ISO 8601 or epoch ms"),
+    max_points: int | None = Query(default=None, ge=1, le=10_000),
+    session: Session = Depends(get_session),
+    current_user: User = Depends(get_current_active_or_consultative_user),
+):
+    """Sampled net measures (value, P&L, greeks, implied volatility) of the
+    option legs the account holds on ``underlying``, oldest first: the numbers
+    the platform computed while the position was open, as the datalake keeps
+    them. A failure of the datalake is a 424 with a code, never a 5xx."""
+    account = get_account(session, account_id, current_user.id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="Account not found")
+
+    from app.services.option_history_service import OptionHistoryUnavailable, fetch_option_history
+
+    try:
+        return fetch_option_history(
+            connection_id=account.connection_id,
+            broker_account=account.account_id,
+            underlying=underlying.strip().upper(),
+            from_ts=from_ts,
+            to_ts=to_ts,
+            max_points=max_points,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OptionHistoryUnavailable as exc:
+        raise HTTPException(
+            status_code=424,
+            detail={"code": "OPTION_HISTORY_UNAVAILABLE", "message": "The history of option positions is not available now."},
+        ) from exc
+
+
 class AccountClosePositionRequest(BaseModel):
     """Close one position of an account by its broker position id."""
     quantity: float = Field(gt=0)
